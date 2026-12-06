@@ -210,3 +210,48 @@ variable "unauthorized_api_calls_extra_excluded_services" {
   type        = list(string)
   default     = []
 }
+
+variable "enable_sso_change_alarm" {
+  description = "Indicates if we should alarm when IAM Identity Center (SSO) users make mutating API calls, i.e. manual changes outside of the pipelines"
+  type        = bool
+  default     = false
+}
+
+variable "sso_change_alarm" {
+  description = "Configuration for the IAM Identity Center (SSO) user change alarm, used when enable_sso_change_alarm is true"
+  type = object({
+    # The name of the metric filter, alarm and saved Logs Insights query
+    name = optional(string, "lz-sso-user-changes")
+    # The CloudWatch metric namespace to publish the metric into
+    namespace = optional(string, "LandingZone/CloudAccess")
+    # Restrict the alarm to these permission set names (e.g. AdministratorAccess); empty means all permission sets
+    permission_sets = optional(list(string), [])
+    # API event names to ignore; these are flagged as non read-only by CloudTrail but do not change resources
+    excluded_event_names = optional(list(string), [
+      "CreateSession",
+      "PutCredentials",
+      "ResumeSession",
+      "SendHeartBeat",
+      "StartQuery",
+      "StartQueryExecution",
+      "StartSession",
+      "StopQuery",
+      "StopQueryExecution",
+      "TerminateSession",
+    ])
+    # Only count successful calls; when false, denied attempts (e.g. blocked by an SCP) also trigger the alarm
+    successful_only = optional(bool, false)
+    # The period in seconds over which the metric is evaluated
+    period = optional(number, 300)
+    # The number of periods over which the metric is compared to the threshold
+    evaluation_periods = optional(number, 1)
+    # The number of changes within a period which triggers the alarm
+    threshold = optional(number, 1)
+  })
+  default = {}
+
+  validation {
+    condition     = alltrue([for name in var.sso_change_alarm.permission_sets : can(regex("^[\\w+=,.@-]{1,32}$", name))])
+    error_message = "Each entry in sso_change_alarm.permission_sets must be a valid permission set name (1-32 characters of [A-Za-z0-9+=,.@_-])."
+  }
+}

@@ -43,3 +43,37 @@ locals {
   ## Name of the sns topic for notifications for budget and cost alerts
   notifications_sns_topic_name = "lz-cloudaccess-notifications"
 }
+
+locals {
+  ## The CloudTrail field holding the IAM role name of the session; for IAM Identity Center
+  ## sessions this is AWSReservedSSO_<PermissionSet>_<suffix>
+  sso_change_alarm_role_field = "$.userIdentity.sessionContext.sessionIssuer.userName"
+
+  ## Match all permission sets, or only those listed
+  sso_change_alarm_principal_condition = length(var.sso_change_alarm.permission_sets) > 0 ? format("(%s)", join(" || ", [
+    for name in var.sso_change_alarm.permission_sets : format("%s = \"AWSReservedSSO_%s_*\"", local.sso_change_alarm_role_field, name)
+  ])) : format("(%s = \"AWSReservedSSO_*\")", local.sso_change_alarm_role_field)
+
+  ## The conditions which together match a mutating API call made by an SSO user
+  sso_change_alarm_conditions = concat(
+    [
+      local.sso_change_alarm_principal_condition,
+      "($.readOnly IS FALSE)",
+      "($.eventType = \"AwsApiCall\")",
+    ],
+    var.sso_change_alarm.successful_only ? ["($.errorCode NOT EXISTS)"] : [],
+    [for name in var.sso_change_alarm.excluded_event_names : format("($.eventName != \"%s\")", name)],
+  )
+
+  ## The CloudWatch Logs metric filter pattern
+  sso_change_alarm_pattern = format("{ %s }", join(" && ", local.sso_change_alarm_conditions))
+
+  ## Logs Insights query used to identify who made the changes when the alarm fires
+  sso_change_alarm_query = <<-EOT
+    fields @timestamp, recipientAccountId, userIdentity.principalId, userIdentity.sessionContext.sessionIssuer.userName as permissionSet, eventSource, eventName, errorCode, sourceIPAddress
+    | filter userIdentity.sessionContext.sessionIssuer.userName like /^AWSReservedSSO_/
+    | filter readOnly = 0 and eventType = "AwsApiCall"
+    | sort @timestamp desc
+    | limit 200
+  EOT
+}

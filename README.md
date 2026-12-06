@@ -17,6 +17,7 @@ This Terraform module provisions the baseline infrastructure and access controls
 - **OIDC-based Pipeline Access**: Creates IAM roles with OIDC authentication for secure CI/CD pipeline access to AWS resources
 - **IAM Permission Boundaries**: Enforces security guardrails on pipeline roles in both Management and Audit accounts
 - **CIS CloudWatch Alarms**: Monitors and alerts on security events based on CIS AWS Foundations Benchmark
+- **SSO User Change Alarm**: Optional alert when IAM Identity Center (SSO) users make manual changes outside of the pipelines
 - **Multi-channel Notifications**: Supports email, Slack, and Microsoft Teams notifications for security alerts
 - **Breakglass Access**: Optional emergency access users with MFA enforcement
 - **AWS Support Integration**: Deploys AWS Support role across all accounts via CloudFormation StackSets
@@ -83,6 +84,8 @@ module "landing_zone" {
   enable_breakglass  = true
   enable_cis_alarms  = true
   breakglass_users   = 2
+
+  enable_sso_change_alarm = true
 
   notifications = {
     email = {
@@ -249,6 +252,81 @@ module "landing_zone" {
   # ... other configuration
 }
 ```
+
+## SSO User Change Alarm
+
+Changes to a landing zone should go through the pipelines, not through people signed in with IAM Identity Center (SSO). The optional SSO change alarm watches the organization CloudTrail log group and alerts you when an SSO user makes a change. It reuses the notification channels configured above (email, Slack or Teams).
+
+Identity Center gives every session a role named `AWSReservedSSO_<PermissionSet>_<suffix>`. The alarm counts each CloudTrail event that:
+
+- came from one of these roles (`userIdentity.sessionContext.sessionIssuer.userName`),
+- changes something (`readOnly` is `false`), and
+- is an API call (`eventType` is `AwsApiCall`), which leaves out sign-in and AWS service events.
+
+### Enabling the SSO Change Alarm
+
+The alarm is disabled by default. To enable it with the defaults, which cover every permission set and fire on the first change:
+
+```hcl
+module "landing_zone" {
+  source = "appvia/cloudaccess-lza/aws"
+
+  enable_sso_change_alarm = true
+
+  notifications = {
+    slack = {
+      webhook_url = "https://hooks.slack.com/services/..."
+    }
+  }
+
+  # ... other configuration
+}
+```
+
+This creates the following resources in the management account:
+
+- a CloudWatch Logs metric filter on `organization_log_group_name`, which publishes the `SSOUserChanges` metric,
+- a CloudWatch alarm on that metric, which sends to the notifications SNS topic, and
+- a saved Logs Insights query, which shows who made each change and what it was.
+
+The alarm only counts changes, so the notification does not say who made them. When it fires, open **CloudWatch → Logs Insights → Saved queries** and run the query of the same name (`lz-sso-user-changes` by default). It lists the account, the user (`userIdentity.principalId` ends in the SSO username), the permission set and the API call.
+
+### Tuning the SSO Change Alarm
+
+```hcl
+module "landing_zone" {
+  source = "appvia/cloudaccess-lza/aws"
+
+  enable_sso_change_alarm = true
+
+  sso_change_alarm = {
+    # Only watch the permission sets that can make changes (default: all permission sets)
+    permission_sets = ["AdministratorAccess", "PowerUserAccess"]
+
+    # Only alert on calls that succeeded. By default, calls refused by an SCP also alert,
+    # which shows someone tried to make a manual change.
+    successful_only = false
+
+    # Calls that CloudTrail marks as changes but that change no resources, such as
+    # Logs Insights or Athena queries and CloudShell or Session Manager sessions.
+    # Setting this list replaces the default list.
+    excluded_event_names = ["StartQuery", "StartQueryExecution", "StartSession", "CreateSession"]
+
+    # Alarm settings
+    period             = 300
+    evaluation_periods = 1
+    threshold          = 1
+  }
+
+  # ... other configuration
+}
+```
+
+Notes:
+
+- **Testing first.** Run the alarm for a week or so, then use the saved query to find event names that fire often but are harmless, and add them to `excluded_event_names`.
+- **Pattern size.** CloudWatch Logs limits a filter pattern to 1024 characters. If too many `permission_sets` and `excluded_event_names` push it over, the plan fails with an error saying so.
+- **Breakglass.** The breakglass IAM users are not SSO sessions, so this alarm does not cover them.
 
 ## Breakglass Users
 
@@ -431,7 +509,7 @@ The `terraform-docs` utility is used to generate this README. Follow the below s
 ## Providers
 
 | Name | Version |
-|------|---------|
+| ---- | ------- |
 | <a name="provider_aws"></a> [aws](#provider\_aws) | >= 6.0.0 |
 | <a name="provider_aws.audit"></a> [aws.audit](#provider\_aws.audit) | >= 6.0.0 |
 | <a name="provider_aws.management"></a> [aws.management](#provider\_aws.management) | >= 6.0.0 |
@@ -439,7 +517,7 @@ The `terraform-docs` utility is used to generate this README. Follow the below s
 ## Inputs
 
 | Name | Description | Type | Default | Required |
-|------|-------------|------|---------|:--------:|
+| ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_aws_accounts"></a> [aws\_accounts](#input\_aws\_accounts) | Map of AWS account names to their account IDs | <pre>object({<br/>    audit_account_id = string<br/>  })</pre> | n/a | yes |
 | <a name="input_aws_support_role_name"></a> [aws\_support\_role\_name](#input\_aws\_support\_role\_name) | Name of the AWS Support role | `string` | `"AWSSupportAccessRole"` | no |
 | <a name="input_aws_support_stack_name"></a> [aws\_support\_stack\_name](#input\_aws\_support\_stack\_name) | Name of the stackset used to deploy the aws support role | `string` | `"lz-aws-support-role"` | no |
@@ -451,9 +529,11 @@ The `terraform-docs` utility is used to generate this README. Follow the below s
 | <a name="input_enable_aws_support"></a> [enable\_aws\_support](#input\_enable\_aws\_support) | Indicates if we should enable AWS Support role | `bool` | `true` | no |
 | <a name="input_enable_breakglass"></a> [enable\_breakglass](#input\_enable\_breakglass) | Indicates if we should enable breakglass users and group | `bool` | `false` | no |
 | <a name="input_enable_cis_alarms"></a> [enable\_cis\_alarms](#input\_enable\_cis\_alarms) | Indicates if we should enable CIS alerts | `bool` | `true` | no |
+| <a name="input_enable_sso_change_alarm"></a> [enable\_sso\_change\_alarm](#input\_enable\_sso\_change\_alarm) | Indicates if we should alarm when IAM Identity Center (SSO) users make mutating API calls, i.e. manual changes outside of the pipelines | `bool` | `false` | no |
 | <a name="input_notifications"></a> [notifications](#input\_notifications) | Configuration for the notifications | <pre>object({<br/>    # The name of the Lambda function to use for notifications<br/>    lambda_name = optional(string, "lz-ca-notifications-slack")<br/>    # A list of email addresses to send notifications to<br/>    email = optional(object({<br/>      # A list of email addresses to send notifications to<br/>      addresses = list(string)<br/>    }), null)<br/>    # The configuration for Slack notifications<br/>    slack = optional(object({<br/>      # The webhook URL for Slack notifications<br/>      webhook_url = string<br/>    }), null)<br/>    # The configuration for Microsoft Teams notifications<br/>    teams = optional(object({<br/>      # The webhook URL for Microsoft Teams notifications<br/>      webhook_url = string<br/>    }), null)<br/>  })</pre> | <pre>{<br/>  "email": {<br/>    "addresses": []<br/>  },<br/>  "lambda_name": "lz-ca-notifications-slack",<br/>  "slack": null,<br/>  "teams": null<br/>}</pre> | no |
 | <a name="input_organization_log_group_name"></a> [organization\_log\_group\_name](#input\_organization\_log\_group\_name) | The name of the CloudWatch log group for the AWS Organization. If not provided, will use the default log group. | `string` | `"aws-controltower/CloudTrailLogs"` | no |
 | <a name="input_repositories"></a> [repositories](#input\_repositories) | List of repository locations for the pipelines. Each 'url' field should be a Git repository URL when common\_provider is 'github' or 'gitlab', or '<organisation-name>/<project-name>/<service-connection-name>' when common\_provider is 'azuredevops'. | <pre>object({<br/>    accelerator = optional(object({<br/>      # The URL for the repository containing the accelerator pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-accelerator")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    accounts = optional(object({<br/>      # The URL for the repository containing the accounts pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-accounts")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    bootstrap = optional(object({<br/>      # The URL for the repository containing the bootstrap pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-bootstrap")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    compliance = optional(object({<br/>      # The URL for the repository containing the compliance pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-compliance")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    cost_management = optional(object({<br/>      # The URL for the repository containing the cost management pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-cost-management")<br/>      # A list of other repositories whom should have access to the terraform state <br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    identity = optional(object({<br/>      # The URL for the repository containing the identity pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-identity")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>    organizations = optional(object({<br/>      # The URL for the repository containing the organizations pipeline code. This should be a Git repository URL.<br/>      url = string<br/>      # The name of the IAM role to use when accessing the permissions<br/>      role_name = optional(string, "lz-aws-organizations")<br/>      # A list of other repositories whom should have access to the terraform state<br/>      shared = optional(list(string), [])<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_read_permissions = optional(map(string), {})<br/>      # A map of additional permissions (in the form of IAM policy actions) that should be added to the role<br/>      additional_write_permissions = optional(map(string), {})<br/>    }), null)<br/>  })</pre> | `{}` | no |
+| <a name="input_sso_change_alarm"></a> [sso\_change\_alarm](#input\_sso\_change\_alarm) | Configuration for the IAM Identity Center (SSO) user change alarm, used when enable\_sso\_change\_alarm is true | <pre>object({<br/>    # The name of the metric filter, alarm and saved Logs Insights query<br/>    name = optional(string, "lz-sso-user-changes")<br/>    # The CloudWatch metric namespace to publish the metric into<br/>    namespace = optional(string, "LandingZone/CloudAccess")<br/>    # Restrict the alarm to these permission set names (e.g. AdministratorAccess); empty means all permission sets<br/>    permission_sets = optional(list(string), [])<br/>    # API event names to ignore; these are flagged as non read-only by CloudTrail but do not change resources<br/>    excluded_event_names = optional(list(string), [<br/>      "CreateSession",<br/>      "PutCredentials",<br/>      "ResumeSession",<br/>      "SendHeartBeat",<br/>      "StartQuery",<br/>      "StartQueryExecution",<br/>      "StartSession",<br/>      "StopQuery",<br/>      "StopQueryExecution",<br/>      "TerminateSession",<br/>    ])<br/>    # Only count successful calls; when false, denied attempts (e.g. blocked by an SCP) also trigger the alarm<br/>    successful_only = optional(bool, false)<br/>    # The period in seconds over which the metric is evaluated<br/>    period = optional(number, 300)<br/>    # The number of periods over which the metric is compared to the threshold<br/>    evaluation_periods = optional(number, 1)<br/>    # The number of changes within a period which triggers the alarm<br/>    threshold = optional(number, 1)<br/>  })</pre> | `{}` | no |
 | <a name="input_tags"></a> [tags](#input\_tags) | Tags to apply to all resources | `map(string)` | `{}` | no |
 | <a name="input_unauthorized_api_calls_extra_excluded_services"></a> [unauthorized\_api\_calls\_extra\_excluded\_services](#input\_unauthorized\_api\_calls\_extra\_excluded\_services) | Optional list of additional AWS services to exclude from unauthorized API call metric filter. | `list(string)` | `[]` | no |
 

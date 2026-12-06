@@ -152,3 +152,84 @@ run "azuredevops_hub_and_spoke_trust" {
     error_message = "Test should run with common_provider set to azuredevops"
   }
 }
+
+run "sso_change_alarm_disabled_by_default" {
+  command = plan
+
+  variables {
+    aws_accounts = {
+      audit_account_id = "222222222222"
+    }
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_log_metric_filter.sso_user_changes) == 0 && length(aws_cloudwatch_metric_alarm.sso_user_changes) == 0
+    error_message = "The SSO change alarm should not be provisioned unless enable_sso_change_alarm is true"
+  }
+}
+
+run "sso_change_alarm_all_permission_sets" {
+  command = plan
+
+  variables {
+    aws_accounts = {
+      audit_account_id = "222222222222"
+    }
+    enable_sso_change_alarm = true
+    sso_change_alarm = {
+      excluded_event_names = ["StartQuery"]
+    }
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_metric_filter.sso_user_changes[0].pattern == "{ ($.userIdentity.sessionContext.sessionIssuer.userName = \"AWSReservedSSO_*\") && ($.readOnly IS FALSE) && ($.eventType = \"AwsApiCall\") && ($.eventName != \"StartQuery\") }"
+    error_message = "The SSO change filter pattern should match mutating API calls from all permission sets"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_metric_filter.sso_user_changes[0].log_group_name == "aws-controltower/CloudTrailLogs"
+    error_message = "The SSO change filter should use the organization trail log group"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.sso_user_changes[0].threshold == 1 && aws_cloudwatch_metric_alarm.sso_user_changes[0].alarm_name == "lz-sso-user-changes"
+    error_message = "The SSO change alarm should fire on the first change by default"
+  }
+}
+
+run "sso_change_alarm_scoped_permission_sets" {
+  command = plan
+
+  variables {
+    aws_accounts = {
+      audit_account_id = "222222222222"
+    }
+    enable_sso_change_alarm = true
+    sso_change_alarm = {
+      permission_sets      = ["AdministratorAccess", "PowerUserAccess"]
+      excluded_event_names = []
+      successful_only      = true
+    }
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_metric_filter.sso_user_changes[0].pattern == "{ ($.userIdentity.sessionContext.sessionIssuer.userName = \"AWSReservedSSO_AdministratorAccess_*\" || $.userIdentity.sessionContext.sessionIssuer.userName = \"AWSReservedSSO_PowerUserAccess_*\") && ($.readOnly IS FALSE) && ($.eventType = \"AwsApiCall\") && ($.errorCode NOT EXISTS) }"
+    error_message = "The SSO change filter pattern should only match the listed permission sets and successful calls"
+  }
+}
+
+run "sso_change_alarm_rejects_invalid_permission_set" {
+  command = plan
+
+  variables {
+    aws_accounts = {
+      audit_account_id = "222222222222"
+    }
+    enable_sso_change_alarm = true
+    sso_change_alarm = {
+      permission_sets = ["Admin Access"]
+    }
+  }
+
+  expect_failures = [var.sso_change_alarm]
+}
